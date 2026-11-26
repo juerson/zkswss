@@ -39,8 +39,10 @@ namespace ZKSWorkerGUI
             textBoxFallback.EnablePasswordToggle();
 
             this.FormClosing += Form1_FormClosing;
+            this.FormClosed += Form1_FormClosed;
             this.Resize += Form1_Resize;
 
+            InitializeEchComboBox();
             InitializeAutoStartHideCheckBox();
             LoadConfig();
             BindDirtyEvents();
@@ -136,6 +138,20 @@ namespace ZKSWorkerGUI
 			}
 		}
 
+		// 窗体真正关闭（程序退出）时，执行两个库的 WAL 检查点，避免 data 目录残留 -wal/-shm 文件
+		private void Form1_FormClosed(object? sender, FormClosedEventArgs e)
+		{
+			try
+			{
+				DatabaseHelper.Instance.CheckpointWal();
+				CidrDatabaseHelper.Instance.CheckpointWal();
+			}
+			catch
+			{
+				// 检查点失败不阻断退出，SQLite 下次打开时会自动恢复
+			}
+		}
+
         // 调整大小，正常最小化到任务栏
         private void Form1_Resize(object? sender, EventArgs e)
         {
@@ -145,9 +161,58 @@ namespace ZKSWorkerGUI
             //     this.Hide();
             // }
         }
+
+        // 接收其他实例发来的“显示窗口”消息（用于防止多开）
+        protected override void WndProc(ref Message m)
+        {
+            if (SingleInstance.ActivateMessage != 0 && m.Msg == SingleInstance.ActivateMessage)
+            {
+                ShowAndActivateWindow();
+                return;
+            }
+
+            base.WndProc(ref m);
+        }
+
+        // 把窗口从托盘/最小化状态恢复并显示到最前面
+        private void ShowAndActivateWindow()
+        {
+            if (!this.Visible)
+            {
+                this.Show();
+            }
+
+            if (this.WindowState == FormWindowState.Minimized)
+            {
+                this.WindowState = FormWindowState.Normal;
+            }
+
+            this.Activate();
+            this.BringToFront();
+
+            // 再抢一次前台，确保窗口浮到最上层
+            SetForegroundWindow(this.Handle);
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
         #endregion
 
         #region UI组件初始化
+
+        // 初始化 ECH 开关下拉框（强制/尝试/关闭）
+        private void InitializeEchComboBox()
+        {
+            comboBoxECH.Items.Clear();
+
+            // 选项值与 zks-core.exe 的 --ech 参数保持一致：on / auto / off
+            comboBoxECH.Items.Add(new EchModeItem { Value = "on", Name = "强制" });
+            comboBoxECH.Items.Add(new EchModeItem { Value = "auto", Name = "尝试" });
+            comboBoxECH.Items.Add(new EchModeItem { Value = "off", Name = "关闭" });
+
+            // 默认关闭
+            comboBoxECH.SelectedIndex = 2;
+        }
 
         // 初始化隐藏启动CheckBox
         private void InitializeAutoStartHideCheckBox()
@@ -164,6 +229,9 @@ namespace ZKSWorkerGUI
             textBoxListen.TextChanged += AnyTextBox_TextChanged;
             textBoxIp.TextChanged += AnyTextBox_TextChanged;
             textBoxFallback.TextChanged += AnyTextBox_TextChanged;
+            textBoxDOHDomain.TextChanged += AnyTextBox_TextChanged;
+            textBoxECHDomain.TextChanged += AnyTextBox_TextChanged;
+            comboBoxECH.SelectedIndexChanged += AnyTextBox_TextChanged;
         }
         #endregion
 
@@ -553,8 +621,11 @@ namespace ZKSWorkerGUI
                         server = "worker.username.workers.dev/session",
                         listen = $"127.0.0.1:{randomPort}",
                         token = "",
-                        ip = "r2.dev",
+                        ip = "www.visa.com,104.18.13.155,104.18.12.0/24",
                         fallback = "",
+                        ech = "off",
+                        ech_domain = Server.DefaultEchDomain,
+                        ech_doh = Server.DefaultDohAddress,
                     },
                 },
                 last_state = new LastState
@@ -719,6 +790,13 @@ namespace ZKSWorkerGUI
             textBoxToken.Text = server.token;
             textBoxIp.Text = server.ip;
             textBoxFallback.Text = server.fallback;
+            textBoxDOHDomain.Text = string.IsNullOrEmpty(server.ech_doh)
+                ? Server.DefaultDohAddress
+                : server.ech_doh;
+            textBoxECHDomain.Text = string.IsNullOrEmpty(server.ech_domain)
+                ? Server.DefaultEchDomain
+                : server.ech_domain;
+            SelectEchMode(server.ech);
 
             _dirty = false; // 刚加载的数据不算修改
             _loading = false;
@@ -728,6 +806,17 @@ namespace ZKSWorkerGUI
             {
                 SetSystemProxy(true);
             }
+        }
+
+        // 根据 --ech 参数值选中对应下拉项（off/auto/on），未知值按关闭处理
+        private void SelectEchMode(string? value)
+        {
+            var target = comboBoxECH.Items
+                .Cast<EchModeItem>()
+                .FirstOrDefault(x => string.Equals(x.Value, value, StringComparison.OrdinalIgnoreCase))
+                ?? comboBoxECH.Items.Cast<EchModeItem>().First(x => x.Value == "off");
+
+            comboBoxECH.SelectedItem = target;
         }
 
         private void SaveCurrentServer()
@@ -744,6 +833,9 @@ namespace ZKSWorkerGUI
             server.token = textBoxToken.Text;
             server.ip = textBoxIp.Text;
             server.fallback = textBoxFallback.Text;
+            server.ech = comboBoxECH.SelectedItem is EchModeItem echMode ? echMode.Value : "off";
+            server.ech_domain = textBoxECHDomain.Text.Trim();
+            server.ech_doh = textBoxDOHDomain.Text.Trim();
 
             // 刷新ComboBox显示，不触发SelectedIndexChanged事件
             int idx = comboBoxServics.SelectedIndex;
@@ -1085,6 +1177,9 @@ namespace ZKSWorkerGUI
                 token = currentServer.token,
                 ip = currentServer.ip,
                 fallback = currentServer.fallback,
+                ech = currentServer.ech,
+                ech_domain = currentServer.ech_domain,
+                ech_doh = currentServer.ech_doh,
             };
 
             // 添加到配置
@@ -1185,11 +1280,16 @@ namespace ZKSWorkerGUI
         // 清空服务器字段
         private void ClearServerFields()
         {
+            _loading = true;
             textBoxServer.Text = string.Empty;
             textBoxListen.Text = string.Empty;
             textBoxToken.Text = string.Empty;
             textBoxIp.Text = string.Empty;
             textBoxFallback.Text = string.Empty;
+            textBoxDOHDomain.Text = Server.DefaultDohAddress;
+            textBoxECHDomain.Text = Server.DefaultEchDomain;
+            SelectEchMode("off");
+            _loading = false;
         }
         #endregion
 
@@ -1376,6 +1476,18 @@ namespace ZKSWorkerGUI
                 if (!string.IsNullOrEmpty(server.fallback))
                     args.Add($"--backup-addrs \"{server.fallback}\"");
 
+                // 添加ECH参数：off=关闭，auto=尝试，on=强制
+                if (!string.IsNullOrEmpty(server.ech))
+                    args.Add($"--ech {server.ech}");
+
+                // 添加ECH配置来源域名
+                if (!string.IsNullOrEmpty(server.ech_domain))
+                    args.Add($"--ech-domain \"{server.ech_domain}\"");
+
+                // 添加获取ECH配置使用的DoH
+                if (!string.IsNullOrEmpty(server.ech_doh))
+                    args.Add($"--ech-doh \"{server.ech_doh}\"");
+
                 // 添加帮助参数
                 // args.Add("-h");
 
@@ -1453,6 +1565,24 @@ namespace ZKSWorkerGUI
             SetRunningState(false);
         }
 
+        // 供 Cidrs 子窗口行头点击时调用：未冻结(非ReadOnly)时替换填入优选地址
+        public bool TryFillIp(string text)
+        {
+            if (textBoxIp.ReadOnly || string.IsNullOrEmpty(text))
+                return false;
+            textBoxIp.Text = text;
+            return true;
+        }
+
+        // 供 Csv 子窗口行头点击时调用：未冻结(非ReadOnly)时替换填入ProxyIP
+        public bool TryFillProxyIp(string text)
+        {
+            if (textBoxFallback.ReadOnly || string.IsNullOrEmpty(text))
+                return false;
+            textBoxFallback.Text = text;
+            return true;
+        }
+
         private void SetRunningState(bool running)
         {
             buttonStart.Enabled = !running;
@@ -1464,6 +1594,9 @@ namespace ZKSWorkerGUI
             textBoxToken.ReadOnly = running;
             textBoxIp.ReadOnly = running;
             textBoxFallback.ReadOnly = running;
+            textBoxDOHDomain.ReadOnly = running;
+            textBoxECHDomain.ReadOnly = running;
+            comboBoxECH.Enabled = !running;
             comboBoxServics.Enabled = !running;
             buttonAdd.Enabled = !running; // 新增按钮
             buttonRename.Enabled = !running; // 重命名按钮
@@ -1580,6 +1713,15 @@ namespace ZKSWorkerGUI
         public override string ToString() => Name;
     }
 
+    // ECH 开关下拉框项，Value 与 zks-core.exe --ech 的取值一致
+    public class EchModeItem
+    {
+        public required string Value { get; set; } // on / auto / off
+        public required string Name { get; set; } // 显示文本：强制 / 尝试 / 关闭
+
+        public override string ToString() => Name;
+    }
+
     // 应用程序上次运行状态
     public class LastState
     {
@@ -1594,6 +1736,10 @@ namespace ZKSWorkerGUI
     // 服务器配置
     public class Server
     {
+        // zks-core.exe --ech-domain、--ech-doh的默认值
+        public const string DefaultEchDomain = "cloudflare-ech.com";
+        public const string DefaultDohAddress = "https://223.5.5.5/dns-query";
+
         public string id { get; set; } = string.Empty; // 服务器唯一标识
         public string name { get; set; } = string.Empty; // 服务器名称
         public string server { get; set; } = string.Empty; // 服务器地址
@@ -1601,6 +1747,9 @@ namespace ZKSWorkerGUI
         public string token { get; set; } = string.Empty; // 身份令牌
         public string ip { get; set; } = string.Empty; // 优选IP地址
         public string fallback { get; set; } = string.Empty; // PROXYIP/CF_FALLBACK_IPS/backup-addrs
+        public string ech { get; set; } = "off"; // ECH 模式：on=强制，auto=尝试，off=关闭
+        public string ech_domain { get; set; } = DefaultEchDomain; // ECH 配置来源域名
+        public string ech_doh { get; set; } = DefaultDohAddress; // 获取 ECH 配置使用的 DoH
     }
     #endregion
 }
