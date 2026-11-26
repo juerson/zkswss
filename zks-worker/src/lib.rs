@@ -24,7 +24,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             serde_json::json!({
                 "status": "ok",
                 "service": "zks-worker",
-                "version": "0.1.0",
+                "version": "0.2.0",
                 "capabilities": ["tcp", "websocket", "zks"]
             })
             .to_string(),
