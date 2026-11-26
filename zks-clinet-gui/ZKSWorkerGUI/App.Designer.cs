@@ -50,6 +50,12 @@ namespace ZKSWorkerGUI
             buttonDel = new Button();
             groupBox1 = new GroupBox();
             groupBox2 = new GroupBox();
+            textBoxECHDomain = new TextBox();
+            linkLabel3 = new LinkLabel();
+            textBoxDOHDomain = new TextBox();
+            linkLabel2 = new LinkLabel();
+            linkLabel1 = new LinkLabel();
+            comboBoxECH = new ComboBox();
             linkLabelCidrsForm = new LinkLabel();
             linkLabelCsvForm = new LinkLabel();
             textBoxFallback = new TextBox();
@@ -68,15 +74,15 @@ namespace ZKSWorkerGUI
             // 
             // textBoxServer
             // 
-            textBoxServer.Location = new Point(124, 43);
+            textBoxServer.Location = new Point(120, 44);
             textBoxServer.Name = "textBoxServer";
-            textBoxServer.Size = new Size(726, 30);
+            textBoxServer.Size = new Size(294, 30);
             textBoxServer.TabIndex = 1;
             // 
             // label2
             // 
             label2.AutoSize = true;
-            label2.Location = new Point(15, 44);
+            label2.Location = new Point(15, 45);
             label2.Name = "label2";
             label2.Size = new Size(100, 24);
             label2.TabIndex = 3;
@@ -145,7 +151,7 @@ namespace ZKSWorkerGUI
             // label4
             // 
             label4.AutoSize = true;
-            label4.Location = new Point(23, 228);
+            label4.Location = new Point(21, 145);
             label4.Name = "label4";
             label4.Size = new Size(82, 24);
             label4.TabIndex = 10;
@@ -153,15 +159,15 @@ namespace ZKSWorkerGUI
             // 
             // textBoxListen
             // 
-            textBoxListen.Location = new Point(124, 227);
+            textBoxListen.Location = new Point(120, 144);
             textBoxListen.Name = "textBoxListen";
-            textBoxListen.Size = new Size(726, 30);
+            textBoxListen.Size = new Size(294, 30);
             textBoxListen.TabIndex = 11;
             // 
             // label7
             // 
             label7.AutoSize = true;
-            label7.Location = new Point(22, 91);
+            label7.Location = new Point(21, 94);
             label7.Name = "label7";
             label7.Size = new Size(82, 24);
             label7.TabIndex = 14;
@@ -169,16 +175,16 @@ namespace ZKSWorkerGUI
             // 
             // textBoxIp
             // 
-            textBoxIp.Location = new Point(124, 135);
+            textBoxIp.Location = new Point(558, 44);
             textBoxIp.Name = "textBoxIp";
-            textBoxIp.Size = new Size(726, 30);
+            textBoxIp.Size = new Size(294, 30);
             textBoxIp.TabIndex = 13;
             // 
             // textBoxToken
             // 
-            textBoxToken.Location = new Point(124, 89);
+            textBoxToken.Location = new Point(120, 94);
             textBoxToken.Name = "textBoxToken";
-            textBoxToken.Size = new Size(726, 30);
+            textBoxToken.Size = new Size(294, 30);
             textBoxToken.TabIndex = 12;
             // 
             // label8
@@ -237,6 +243,12 @@ namespace ZKSWorkerGUI
             // 
             // groupBox2
             // 
+            groupBox2.Controls.Add(textBoxECHDomain);
+            groupBox2.Controls.Add(linkLabel3);
+            groupBox2.Controls.Add(textBoxDOHDomain);
+            groupBox2.Controls.Add(linkLabel2);
+            groupBox2.Controls.Add(linkLabel1);
+            groupBox2.Controls.Add(comboBoxECH);
             groupBox2.Controls.Add(linkLabelCidrsForm);
             groupBox2.Controls.Add(linkLabelCsvForm);
             groupBox2.Controls.Add(textBoxFallback);
@@ -247,12 +259,74 @@ namespace ZKSWorkerGUI
             groupBox2.Controls.Add(textBoxToken);
             groupBox2.Controls.Add(label7);
             groupBox2.Controls.Add(textBoxIp);
-            groupBox2.Location = new Point(21, 128);
+            groupBox2.Location = new Point(21, 134);
             groupBox2.Name = "groupBox2";
-            groupBox2.Size = new Size(881, 276);
+            groupBox2.Size = new Size(881, 256);
             groupBox2.TabIndex = 29;
             groupBox2.TabStop = false;
             groupBox2.Text = "参数设置";
+            // 
+            // textBoxECHDomain
+            // 
+            textBoxECHDomain.Location = new Point(558, 193);
+            textBoxECHDomain.Name = "textBoxECHDomain";
+            textBoxECHDomain.Size = new Size(294, 30);
+            textBoxECHDomain.TabIndex = 39;
+            // 
+            // linkLabel3
+            // 
+            linkLabel3.ActiveLinkColor = Color.Maroon;
+            linkLabel3.AutoSize = true;
+            linkLabel3.LinkBehavior = LinkBehavior.NeverUnderline;
+            linkLabel3.LinkColor = Color.Maroon;
+            linkLabel3.Location = new Point(460, 195);
+            linkLabel3.Name = "linkLabel3";
+            linkLabel3.Size = new Size(82, 24);
+            linkLabel3.TabIndex = 38;
+            linkLabel3.TabStop = true;
+            linkLabel3.Text = "ECH域名";
+            // 
+            // textBoxDOHDomain
+            // 
+            textBoxDOHDomain.Location = new Point(120, 194);
+            textBoxDOHDomain.Name = "textBoxDOHDomain";
+            textBoxDOHDomain.Size = new Size(294, 30);
+            textBoxDOHDomain.TabIndex = 37;
+            // 
+            // linkLabel2
+            // 
+            linkLabel2.ActiveLinkColor = Color.Maroon;
+            linkLabel2.AutoSize = true;
+            linkLabel2.LinkBehavior = LinkBehavior.NeverUnderline;
+            linkLabel2.LinkColor = Color.Maroon;
+            linkLabel2.Location = new Point(15, 194);
+            linkLabel2.Name = "linkLabel2";
+            linkLabel2.Size = new Size(89, 24);
+            linkLabel2.TabIndex = 36;
+            linkLabel2.TabStop = true;
+            linkLabel2.Text = "DOH地址";
+            // 
+            // linkLabel1
+            // 
+            linkLabel1.ActiveLinkColor = Color.Maroon;
+            linkLabel1.AutoSize = true;
+            linkLabel1.LinkBehavior = LinkBehavior.NeverUnderline;
+            linkLabel1.LinkColor = Color.Maroon;
+            linkLabel1.Location = new Point(459, 145);
+            linkLabel1.Name = "linkLabel1";
+            linkLabel1.Size = new Size(82, 24);
+            linkLabel1.TabIndex = 35;
+            linkLabel1.TabStop = true;
+            linkLabel1.Text = "开启ECH";
+            // 
+            // comboBoxECH
+            // 
+            comboBoxECH.DropDownStyle = ComboBoxStyle.DropDownList;
+            comboBoxECH.FormattingEnabled = true;
+            comboBoxECH.Location = new Point(558, 142);
+            comboBoxECH.Name = "comboBoxECH";
+            comboBoxECH.Size = new Size(294, 32);
+            comboBoxECH.TabIndex = 34;
             // 
             // linkLabelCidrsForm
             // 
@@ -260,7 +334,7 @@ namespace ZKSWorkerGUI
             linkLabelCidrsForm.AutoSize = true;
             linkLabelCidrsForm.LinkBehavior = LinkBehavior.NeverUnderline;
             linkLabelCidrsForm.LinkColor = Color.Maroon;
-            linkLabelCidrsForm.Location = new Point(23, 139);
+            linkLabelCidrsForm.Location = new Point(457, 46);
             linkLabelCidrsForm.Name = "linkLabelCidrsForm";
             linkLabelCidrsForm.Size = new Size(82, 24);
             linkLabelCidrsForm.TabIndex = 33;
@@ -274,7 +348,7 @@ namespace ZKSWorkerGUI
             linkLabelCsvForm.AutoSize = true;
             linkLabelCsvForm.LinkBehavior = LinkBehavior.NeverUnderline;
             linkLabelCsvForm.LinkColor = Color.Maroon;
-            linkLabelCsvForm.Location = new Point(26, 183);
+            linkLabelCsvForm.Location = new Point(462, 96);
             linkLabelCsvForm.Name = "linkLabelCsvForm";
             linkLabelCsvForm.Size = new Size(74, 24);
             linkLabelCsvForm.TabIndex = 32;
@@ -284,9 +358,9 @@ namespace ZKSWorkerGUI
             // 
             // textBoxFallback
             // 
-            textBoxFallback.Location = new Point(124, 181);
+            textBoxFallback.Location = new Point(558, 93);
             textBoxFallback.Name = "textBoxFallback";
-            textBoxFallback.Size = new Size(726, 30);
+            textBoxFallback.Size = new Size(294, 30);
             textBoxFallback.TabIndex = 27;
             // 
             // groupBox3
@@ -296,7 +370,7 @@ namespace ZKSWorkerGUI
             groupBox3.Controls.Add(checkBoxAutoStart);
             groupBox3.Controls.Add(checkBoxSystemProxy);
             groupBox3.Controls.Add(buttonStart);
-            groupBox3.Location = new Point(21, 420);
+            groupBox3.Location = new Point(21, 412);
             groupBox3.Name = "groupBox3";
             groupBox3.Size = new Size(881, 147);
             groupBox3.TabIndex = 30;
@@ -351,7 +425,7 @@ namespace ZKSWorkerGUI
             // 
             groupBox4.Controls.Add(linkClearLog);
             groupBox4.Controls.Add(textBoxLog);
-            groupBox4.Location = new Point(21, 583);
+            groupBox4.Location = new Point(21, 581);
             groupBox4.Name = "groupBox4";
             groupBox4.Size = new Size(881, 382);
             groupBox4.TabIndex = 31;
@@ -430,5 +504,11 @@ namespace ZKSWorkerGUI
         private TextBox textBoxFallback;
         private LinkLabel linkLabelCsvForm;
         private LinkLabel linkLabelCidrsForm;
+        private TextBox textBoxDOHDomain;
+        private LinkLabel linkLabel2;
+        private LinkLabel linkLabel1;
+        private ComboBox comboBoxECH;
+        private TextBox textBoxECHDomain;
+        private LinkLabel linkLabel3;
     }
 }
