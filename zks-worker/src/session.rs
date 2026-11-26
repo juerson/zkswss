@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use futures::channel::mpsc;
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -779,9 +779,11 @@ impl WorkerSession {
         stream_id: StreamId,
         active_streams: Rc<RefCell<HashMap<StreamId, StreamInfo>>>,
     ) {
-        // 16 KiB is a good fit: large enough for most TLS records, small enough
-        // to stay inside WASM's linear memory without touching the GC heap.
-        let mut read_buffer = vec![0u8; 16384];
+        // 64 KiB per read: bigger chunks mean fewer WS messages and fewer event
+        // loop turns (CF caps a single WS message at 1 MiB, so this is safe).
+        // Throughput on a DO is limited by event-loop scheduling, not memcpy,
+        // so larger reads win.
+        let mut read_buffer = vec![0u8; 65536];
 
         loop {
             futures::select! {
@@ -852,30 +854,20 @@ impl WorkerSession {
             streams.get(&stream_id).map(|info| info.write_tx.clone())
         };
 
-        if let Some(mut write_tx) = write_tx_opt {
-            match write_tx.try_send(Bytes::copy_from_slice(payload)) {
-                Ok(()) => {}
-                Err(e) if e.is_full() => {
-                    console_warn!(
-                        "[WorkerSession] Dropping packet for stream {} (buffer full, {} bytes dropped)",
-                        stream_id,
-                        payload.len()
-                    );
-                }
-                Err(e) if e.is_disconnected() => {
-                    self.active_streams.borrow_mut().remove(&stream_id);
-                    console_error!(
-                        "[WorkerSession] Write channel closed for stream {}",
-                        stream_id
-                    );
-                }
-                Err(_) => {
-                    self.active_streams.borrow_mut().remove(&stream_id);
-                }
-            }
-        } else {
-            console_warn!("[WorkerSession] Data for unknown stream {}", stream_id);
+    if let Some(mut write_tx) = write_tx_opt {
+        // 背压而非丢包:缓冲满说明目标 socket 写得慢,等待 socket 任务消费。
+        // TCP 流丢一个分片整条就废了(TLS 记录损坏、序号断裂),宁可使本条
+        // WS 消息处理慢下来 —— CF 会把后续消息排队,形成端到端背压。
+        if let Err(_e) = write_tx.send(Bytes::copy_from_slice(payload)).await {
+            self.active_streams.borrow_mut().remove(&stream_id);
+            console_warn!(
+                "[WorkerSession] Write channel closed for stream {}",
+                stream_id
+            );
         }
+    } else {
+        console_warn!("[WorkerSession] Data for unknown stream {}", stream_id);
+    }
 
         Ok(())
     }
