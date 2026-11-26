@@ -1,0 +1,20 @@
+根据proxy/router.rs源码下面的顺序来使用，不存在才使用其它的，而不是合并一起使用的：
+
+let db_paths = [
+    "mmdb/Merged-IP.mmdb",
+    "mmdb/Country.mmdb",
+    "mmdb/GeoLite2-Country.mmdb",
+    "mmdb/GeoIP2-Country.mmdb",
+];
+
+手动下载地址：
+GeoLite2-Country.mmdb
+https://github.com/P3TERX/GeoLite.mmdb
+https://github.com/8bitsaver/maxmind-geoip
+
+Country.mmdb
+https://github.com/runetfreedom/russia-blocked-geoip
+https://github.com/Dreamacro/maxmind-geoip
+
+Merged-IP.mmdb
+https://github.com/NetworkCats/Merged-IP-Data
