@@ -3,6 +3,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod client;
+pub mod ech;
+mod io;
+mod state;
+mod transport;
+
 pub use client::TunnelClient;
 
 /// 解析 WebSocket URL
