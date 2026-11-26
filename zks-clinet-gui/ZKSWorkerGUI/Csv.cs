@@ -42,9 +42,9 @@ namespace ZKSWorkerGUI
 
         private readonly string[] BuiltInUrls = new string[]
         {
-            "https://hk.gh-proxy.org/https://raw.githubusercontent.com/FoolVPN-ID/Nautica/refs/heads/main/proxyList.txt",
-            "https://hk.gh-proxy.org/https://raw.githubusercontent.com/papapapapdelesia/Emilia/refs/heads/main/Data/Country-ALIVE.txt",
-            "https://hk.gh-proxy.org/https://raw.githubusercontent.com/tubesteer/proxy_ip/refs/heads/main/alive.txt",
+            "https://raw.githubusercontent.com/FoolVPN-ID/Nautica/refs/heads/main/proxyList.txt",
+            "https://raw.githubusercontent.com/papapapapdelesia/Emilia/refs/heads/main/Data/Country-ALIVE.txt",
+            "https://raw.githubusercontent.com/tubesteer/proxy_ip/refs/heads/main/alive.txt",
         };
         #endregion
 
@@ -1060,8 +1060,16 @@ namespace ZKSWorkerGUI
                     {
                         string ipPort = $"{ip}:{port}";
                         Clipboard.SetText(ipPort);
+
+                        // 尝试同步填入主窗口ProxyIP输入框（冻结时仅复制）
+                        string fillMsg = "";
+                        if (Owner is App app && app.TryFillProxyIp(ipPort))
+                        {
+                            fillMsg = "，并已填入主窗口ProxyIP";
+                        }
+
                         MessageBox.Show(
-                            $"已复制: {ipPort}",
+                            $"已复制: {ipPort}{fillMsg}",
                             "复制成功",
                             MessageBoxButtons.OK,
                             MessageBoxIcon.Information
