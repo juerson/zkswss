@@ -15,8 +15,8 @@ bytes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-worker = "0.7"
-wasm-streams = "0.5"
+worker = "0.9.0"
+wasm-streams = "0.7.1"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 console_error_panic_hook = "0.1"
