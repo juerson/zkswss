@@ -88,6 +88,16 @@ namespace ZKSWorkerGUI
             command.CommandText = "ANALYZE;";
             command.ExecuteNonQuery();
         }
+
+        // 退出前执行 WAL 检查点：将 -wal 日志合并回主库并截断为0，避免残留 -wal/-shm 文件
+        public void CheckpointWal()
+        {
+            using var connection = new SqliteConnection(_connectionString);
+            connection.Open();
+            var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+            command.ExecuteNonQuery();
+        }
         #endregion
 
         #region 查询数据
@@ -561,6 +571,16 @@ namespace ZKSWorkerGUI
             command.ExecuteNonQuery();
 
             command.CommandText = "ANALYZE;";
+            command.ExecuteNonQuery();
+        }
+
+        // 退出前执行 WAL 检查点：将 -wal 日志合并回主库并截断为0，避免残留 -wal/-shm 文件
+        public void CheckpointWal()
+        {
+            using var connection = new SqliteConnection(_connectionString);
+            connection.Open();
+            var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
             command.ExecuteNonQuery();
         }
 
