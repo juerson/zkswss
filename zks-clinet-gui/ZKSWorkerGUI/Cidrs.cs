@@ -29,7 +29,7 @@ namespace ZKSWorkerGUI
             new Dictionary<int, List<string[]>>();
         private CancellationTokenSource? _prefetchCancellationTokenSource;
         private int _lastTotalCountForCache = 0;
-        private string proxyUrl = "https://hk.gh-proxy.org/";
+        //private string proxyUrl = "https://hk.gh-proxy.org/";
 
         // 搜索相关
         private string _searchKeyword = "";
@@ -460,7 +460,8 @@ namespace ZKSWorkerGUI
                     string tagName = tagElement.GetString() ?? "";
                     if (!string.IsNullOrEmpty(tagName))
                     {
-                        return $"{proxyUrl}https://github.com/{owner}/{repo}/releases/download/{tagName}/{fileName}";
+                        //return $"{proxyUrl}https://github.com/{owner}/{repo}/releases/download/{tagName}/{fileName}";
+                        return $"https://github.com/{owner}/{repo}/releases/download/{tagName}/{fileName}";
                     }
                 }
             }
@@ -869,8 +870,16 @@ namespace ZKSWorkerGUI
                         if (!string.IsNullOrEmpty(cidr))
                         {
                             Clipboard.SetText(cidr);
+
+                            // 尝试同步填入主窗口优选地址输入框（冻结时仅复制）
+                            string fillMsg = "";
+                            if (Owner is App app && app.TryFillIp(cidr))
+                            {
+                                fillMsg = "，并已填入主窗口优选地址";
+                            }
+
                             MessageBox.Show(
-                                $"已复制：{cidr}",
+                                $"已复制：{cidr}{fillMsg}",
                                 "复制成功",
                                 MessageBoxButtons.OK,
                                 MessageBoxIcon.Information
