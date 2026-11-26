@@ -1,11 +1,15 @@
 use super::router::{ProxyRouter, RuleAction};
-use super::{log_action, relay_direct, resolve_action};
+use super::{
+    connect_direct, log_action, relay_direct, resolve_action, HANDSHAKE_TIMEOUT,
+};
 use crate::cli::Mode;
+use crate::dns::DnsResolver;
 use crate::tunnel::client::TunnelClient;
 use std::{net::Ipv6Addr, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    time::timeout,
 };
 use tracing::{debug, error};
 
@@ -23,6 +27,7 @@ const REP_ATYP_NOT_SUPPORTED: u8 = 0x08;
 pub struct Socks5Server {
     tunnel: Arc<TunnelClient>,
     router: Option<Arc<ProxyRouter>>,
+    resolver: Option<Arc<DnsResolver>>,
     mode: Mode,
 }
 
@@ -31,6 +36,7 @@ impl Socks5Server {
         Self {
             tunnel: Arc::new(tunnel),
             router: None,
+            resolver: None,
             mode: Mode::Socks5,
         }
     }
@@ -39,6 +45,7 @@ impl Socks5Server {
         Self {
             tunnel: Arc::new(tunnel),
             router: None,
+            resolver: None,
             mode,
         }
     }
@@ -47,6 +54,7 @@ impl Socks5Server {
         Self {
             tunnel: Arc::new(tunnel),
             router: Some(router),
+            resolver: None,
             mode: Mode::Socks5,
         }
     }
@@ -59,8 +67,15 @@ impl Socks5Server {
         Self {
             tunnel: Arc::new(tunnel),
             router: Some(router),
+            resolver: None,
             mode,
         }
+    }
+
+    /// 接线 DNS 解析器（Direct 分支与 IP 规则判定走它，永不回退系统 DNS）。
+    pub fn with_dns_resolver(mut self, resolver: Arc<DnsResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
     }
 
     pub async fn run(
@@ -70,13 +85,18 @@ impl Socks5Server {
         loop {
             let (stream, addr) = listener.accept().await?;
             debug!("New SOCKS5 connection from {}", addr);
+            // 本地入站关 Nagle：握手小包/浏览器小请求不再被攒包延迟
+            let _ = stream.set_nodelay(true);
 
             let tunnel = self.tunnel.clone();
             let router = self.router.clone();
+            let resolver = self.resolver.clone();
             let mode = self.mode.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = handle_socks5_connection(stream, tunnel, router, mode).await {
+                if let Err(e) =
+                    handle_socks5_connection(stream, tunnel, router, resolver, mode).await
+                {
                     error!("SOCKS5 error from {}: {}", addr, e);
                 }
             });
@@ -117,8 +137,70 @@ pub(crate) async fn handle_socks5_connection(
     mut stream: TcpStream,
     tunnel: Arc<TunnelClient>,
     router: Option<Arc<ProxyRouter>>,
+    resolver: Option<Arc<DnsResolver>>,
     mode: Mode,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // 握手（纯字节读取）限时：只防"连上不发包"的呆客户端泄漏任务；
+    // 路由判定/建连/转发各有自己的超时，长连接绝不设总超时。
+    let (host, port) = match timeout(HANDSHAKE_TIMEOUT, socks5_handshake(&mut stream)).await {
+        Ok(Ok(hp)) => hp,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err("SOCKS5 handshake timed out".into()),
+    };
+
+    // 路由逻辑（域名优先，不必要时不解析）
+    let action = resolve_action(&router, resolver.as_ref(), &host).await;
+    log_action(&mode, &action, &host, port);
+
+    // 统一处理执行
+    match action {
+        RuleAction::Reject => {
+            stream
+                .write_all(&socks5_reply(REP_HOST_UNREACHABLE))
+                .await?;
+        }
+        RuleAction::Proxy | RuleAction::Named(_) => match tunnel.open_stream(&host, port).await {
+            Ok((id, rx)) => {
+                stream.write_all(&socks5_reply(REP_SUCCESS)).await?;
+                tunnel.relay(id, stream, rx).await?;
+            }
+            Err(_) => {
+                stream
+                    .write_all(&socks5_reply(REP_HOST_UNREACHABLE))
+                    .await?;
+            }
+        },
+        RuleAction::Direct => {
+            // 关键：域名解析必须走 DnsResolver（默认 tunnel://），
+            // 失败即拒绝 —— 不用 TcpStream::connect((host, port)) 触发系统 DNS。
+            match connect_direct(
+                resolver.as_ref(),
+                &host,
+                port,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            {
+                Ok(target) => {
+                    stream.write_all(&socks5_reply(REP_SUCCESS)).await?;
+                    relay_direct(stream, target).await;
+                }
+                Err(e) => {
+                    debug!("SOCKS5 direct connect {}:{} failed: {}", host, port, e);
+                    stream
+                        .write_all(&socks5_reply(REP_HOST_UNREACHABLE))
+                        .await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// SOCKS5 握手：版本协商 + 命令/目标地址读取。只做字节读取与协议应答。
+async fn socks5_handshake(
+    stream: &mut TcpStream,
+) -> Result<(String, u16), Box<dyn std::error::Error + Send + Sync>> {
     // 握手
     let ver = stream.read_u8().await?;
     if ver != SOCKS_VERSION {
@@ -142,7 +224,7 @@ pub(crate) async fn handle_socks5_connection(
     }
 
     // 解析目标地址
-    let (host, port) = match read_addr(&mut stream).await {
+    let (host, port) = match read_addr(stream).await {
         Ok(addr) => addr,
         Err(_) => {
             stream
@@ -152,46 +234,7 @@ pub(crate) async fn handle_socks5_connection(
         }
     };
 
-    // 路由逻辑
-    let action = resolve_action(&router, &host, port, None).await;
-    log_action(&mode, &action, &host, port);
-
-    // 统一处理执行
-    match action {
-        RuleAction::Reject => {
-            stream
-                .write_all(&socks5_reply(REP_HOST_UNREACHABLE))
-                .await?;
-        }
-        RuleAction::Proxy | RuleAction::Named(_) => match tunnel.open_stream(&host, port).await {
-            Ok((id, rx)) => {
-                stream.write_all(&socks5_reply(REP_SUCCESS)).await?;
-                tunnel.relay(id, stream, rx).await?;
-            }
-            Err(_) => {
-                stream
-                    .write_all(&socks5_reply(REP_HOST_UNREACHABLE))
-                    .await?;
-            }
-        },
-        RuleAction::Direct => {
-            let conn = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                TcpStream::connect((host.as_str(), port)),
-            )
-            .await;
-
-            if let Ok(Ok(target)) = conn {
-                stream.write_all(&socks5_reply(REP_SUCCESS)).await?;
-                relay_direct(stream, target).await;
-            } else {
-                stream
-                    .write_all(&socks5_reply(REP_HOST_UNREACHABLE))
-                    .await?;
-            }
-        }
-    }
-    Ok(())
+    Ok((host, port))
 }
 
 fn socks5_reply(rep: u8) -> [u8; 10] {

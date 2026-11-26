@@ -1,3 +1,4 @@
+use crate::proxy::mrs;
 use ahash::AHashMap;
 use arc_swap::ArcSwap;
 use ipnetwork::IpNetwork;
@@ -7,11 +8,13 @@ use std::{
     collections::HashMap,
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
     time::{Duration, Instant},
 };
 use thiserror::Error;
-use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 // ── 错误类型 ──────────────────────────────────────────────────────────────────
@@ -324,6 +327,20 @@ fn domain_has_suffix(domain: &str, suffix: &str) -> bool {
             && domain.as_bytes()[domain.len() - suffix.len() - 1] == b'.')
 }
 
+/// 该规则谓词是否需要"目标 IP"（即需要把域名解析成地址才能匹配）。
+/// 源地址/端口/进程/协议类谓词与 DNS 无关。
+fn rule_type_needs_ip(rt: &RuleType) -> bool {
+    match rt {
+        RuleType::Network(_) | RuleType::Ip(_) | RuleType::GeoLocation(_) => true,
+        RuleType::RuleSet(_) => true,
+        RuleType::And(conds) | RuleType::Or(conds) => {
+            conds.iter().any(|c| rule_type_needs_ip(&c.rule_type))
+        }
+        RuleType::Not(cond) => rule_type_needs_ip(&cond.rule_type),
+        _ => false,
+    }
+}
+
 // ── DomainIndex：AHashMap 精确匹配 + TLD 分桶后缀 ────────────────────────────
 
 #[derive(Debug, Default)]
@@ -465,6 +482,21 @@ pub struct RuleProviderConfig {
     pub url: Option<String>,
     pub path: Option<String>,
     pub interval: Option<u64>,
+    /// 可选：显式声明规则集格式。缺省按文件头自动识别
+    /// （zstd → `.mrs`，`SRS` → sing-box，其余按 UTF-8 文本）。
+    #[serde(default)]
+    pub format: Option<ProviderFormat>,
+}
+
+/// 规则集文件格式。
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderFormat {
+    #[serde(alias = "yml")]
+    Yaml,
+    Text,
+    Mrs,
+    Srs,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -520,6 +552,19 @@ impl RuleSet {
         self.ttl
             .map(|t| self.loaded_at.elapsed() > t)
             .unwrap_or(false)
+    }
+
+    /// 该规则集是否真的含 IP 谓词（决定路由判定是否需要解析域名）。
+    /// 空/纯域名的规则集永远不该触发 DNS。
+    pub fn requires_resolution(&self) -> bool {
+        match self.behavior {
+            ProviderBehavior::Domain => false,
+            _ => {
+                !self.ip_index.networks.is_empty()
+                    || !self.ip_index.exact_v4.is_empty()
+                    || !self.ip_index.exact_v6.is_empty()
+            }
+        }
     }
 
     pub fn parse_content(
@@ -603,6 +648,121 @@ impl RuleSet {
             }
         }
 
+        Self::assemble(
+            name,
+            behavior,
+            domain_index,
+            ip_index,
+            &classical_rules,
+            source,
+            ttl,
+        )
+    }
+
+    /// 按文件内容加载 provider（文本 / Clash YAML / `.mrs`）。
+    ///
+    /// 格式判定顺序：显式 `format` 配置 → 文件头嗅探
+    /// （zstd 帧头 → `.mrs`；明文 `SRS` → sing-box；其余按 UTF-8 文本）。
+    pub fn parse_provider_bytes(
+        name: &str,
+        raw: &[u8],
+        behavior: &ProviderBehavior,
+        source: RuleSetSource,
+        ttl: Option<Duration>,
+        format: Option<ProviderFormat>,
+    ) -> Result<Self, String> {
+        let detected = match format {
+            Some(ProviderFormat::Mrs) => mrs::Detected::Mrs,
+            Some(ProviderFormat::Srs) => mrs::Detected::Srs,
+            Some(ProviderFormat::Yaml) | Some(ProviderFormat::Text) => mrs::Detected::Text,
+            None => mrs::detect(raw),
+        };
+
+        match detected {
+            mrs::Detected::Mrs => Self::parse_mrs(name, raw, behavior, source, ttl),
+            mrs::Detected::Srs => Err(
+                "不支持 sing-box .srs 规则集；请用 `sing-box rule-set decompile` 转成文本，\
+                 或用 mihomo `convert-ruleset` 转成 .mrs"
+                    .to_string(),
+            ),
+            mrs::Detected::Text => {
+                let text = std::str::from_utf8(raw)
+                    .map_err(|e| format!("规则集不是合法 UTF-8 文本: {}", e))?;
+                Ok(Self::parse_content(name, text, behavior, source, ttl))
+            }
+        }
+    }
+
+    fn parse_mrs(
+        name: &str,
+        raw: &[u8],
+        behavior: &ProviderBehavior,
+        source: RuleSetSource,
+        ttl: Option<Duration>,
+    ) -> Result<Self, String> {
+        let decoded = mrs::parse(raw).map_err(|e| format!(".mrs 解析失败: {}", e))?;
+
+        let mut domain_index = DomainIndex::default();
+        let mut ip_index = IpIndex::default();
+
+        match (decoded.body, behavior) {
+            (mrs::MrsBody::Domain(entries), ProviderBehavior::Domain) => {
+                let declared = decoded.declared_count;
+                if declared != entries.len() {
+                    // 不是错误，但说明文件里精确/后缀被合并过，值得留一条线索。
+                    debug!(
+                        ".mrs '{}': 头部声明 {} 条，trie 展开 {} 条",
+                        name,
+                        declared,
+                        entries.len()
+                    );
+                }
+                for entry in entries {
+                    let pattern = if entry.sub_only {
+                        DomainPattern::Suffix(entry.name.to_lowercase())
+                    } else {
+                        DomainPattern::Exact(entry.name.to_lowercase())
+                    };
+                    domain_index.insert(pattern, RuleAction::Direct);
+                }
+                domain_index.build();
+            }
+            (mrs::MrsBody::IpCidr(nets), ProviderBehavior::IpCidr) => {
+                for net in nets {
+                    ip_index.insert(net, RuleAction::Direct);
+                }
+                ip_index.build();
+            }
+            (body, wanted) => {
+                return Err(format!(
+                    "behavior 不匹配：配置为 {:?}，但 .mrs 文件是 {}",
+                    wanted,
+                    body.kind()
+                ));
+            }
+        }
+
+        Ok(Self::assemble(
+            name,
+            behavior,
+            domain_index,
+            ip_index,
+            &[],
+            source,
+            ttl,
+        ))
+    }
+
+    /// 用已建好的索引构造 `RuleSet`（文本与 `.mrs` 两条加载路径共用）。
+    fn assemble(
+        name: &str,
+        behavior: &ProviderBehavior,
+        domain_index: DomainIndex,
+        ip_index: IpIndex,
+        classical_rules: &[Rule],
+        source: RuleSetSource,
+        ttl: Option<Duration>,
+    ) -> Self {
         let suffix_count: usize = domain_index.suffix_buckets.values().map(|b| b.len()).sum();
         let rule_count = domain_index.exact.len()
             + suffix_count
@@ -721,6 +881,10 @@ pub struct ProxyRouter {
     pub default_action: RuleAction,
     rule_sets: Arc<ArcSwap<HashMap<String, RuleSet>>>,
     pub geoip_reader: Option<maxminddb::Reader<Vec<u8>>>,
+    /// 是否存在"需要解析域名才能匹配"的 IP 谓词规则（无 no-resolve）。
+    /// false 时 `resolve_action` 永不触发 DNS —— 这是防泄漏的第一性原理：
+    /// 能不解析就不解析。
+    needs_ip_resolution: AtomicBool,
 }
 
 impl std::fmt::Debug for ProxyRouter {
@@ -787,7 +951,10 @@ fn make_builtin_direct_rules() -> Vec<Rule> {
             rule_type: RuleType::Network(net),
             action: RuleAction::Direct,
             description: Some("builtin: private/reserved".into()),
-            no_resolve: false,
+            // 内置私网/保留段不触发本地解析：字面 IP 目标仍然直接命中；
+            // 只有用户显式配置了"需要解析"的 IP 规则（无 no-resolve）时
+            // 才会走 DnsResolver（见 ProxyRouter::needs_ip_resolution）。
+            no_resolve: true,
         })
     }));
 
@@ -810,13 +977,15 @@ fn make_builtin_direct_rules() -> Vec<Rule> {
 
 // ── Provider 加载辅助 ──────────────────────────────────────────────────────────────────────
 
-async fn fetch_url(url: &str) -> Result<String, RouterError> {
-    reqwest::get(url)
+async fn fetch_url(url: &str) -> Result<Vec<u8>, RouterError> {
+    // 必须按字节读：`.mrs` 是二进制，`.text()` 会破坏内容。
+    let bytes = reqwest::get(url)
         .await
         .map_err(|e| RouterError::Network(e.to_string()))?
-        .text()
+        .bytes()
         .await
-        .map_err(|e| RouterError::Network(e.to_string()))
+        .map_err(|e| RouterError::Network(e.to_string()))?;
+    Ok(bytes.to_vec())
 }
 
 async fn load_provider_entry(
@@ -832,7 +1001,7 @@ async fn load_provider_entry(
 
             let cached = if let Some(ref cp) = cache_path {
                 if cp.exists() {
-                    tokio::fs::read_to_string(cp).await.ok()
+                    tokio::fs::read(cp).await.ok()
                 } else {
                     None
                 }
@@ -840,7 +1009,7 @@ async fn load_provider_entry(
                 None
             };
 
-            let content: String = if let Some(c) = cached {
+            let raw: Vec<u8> = if let Some(c) = cached {
                 c
             } else if let Some(url) = &cfg.url {
                 match fetch_url(url).await {
@@ -864,23 +1033,33 @@ async fn load_provider_entry(
             };
 
             let source = RuleSetSource::Url(cfg.url.clone().unwrap_or_default());
-            let set = RuleSet::parse_content(name, &content, &cfg.behavior, source, ttl);
-            Some((name.to_string(), set))
+            match RuleSet::parse_provider_bytes(name, &raw, &cfg.behavior, source, ttl, cfg.format)
+            {
+                Ok(set) => Some((name.to_string(), set)),
+                Err(e) => {
+                    warn!("Failed to parse rule set '{}': {}", name, e);
+                    None
+                }
+            }
         }
 
         ProviderSourceType::File => {
             let path = cfg.path.as_deref().map(|p| base_dir.join(p))?;
-            match tokio::fs::read_to_string(&path).await {
-                Ok(c) => {
-                    let set = RuleSet::parse_content(
-                        name,
-                        &c,
-                        &cfg.behavior,
-                        RuleSetSource::File(path),
-                        ttl,
-                    );
-                    Some((name.to_string(), set))
-                }
+            match tokio::fs::read(&path).await {
+                Ok(raw) => match RuleSet::parse_provider_bytes(
+                    name,
+                    &raw,
+                    &cfg.behavior,
+                    RuleSetSource::File(path),
+                    ttl,
+                    cfg.format,
+                ) {
+                    Ok(set) => Some((name.to_string(), set)),
+                    Err(e) => {
+                        warn!("Failed to parse rule set file '{}': {}", name, e);
+                        None
+                    }
+                },
                 Err(e) => {
                     warn!("Failed to read rule set file '{}': {}", name, e);
                     None
@@ -956,12 +1135,13 @@ impl ProxyRouter {
             + router.ip_index.exact_v6.len();
 
         info!(
-            "Router ready — domain exact={}, suffix={}, IPs={}, slow={}, rule_sets={}",
+            "Router ready — domain exact={}, suffix={}, IPs={}, slow={}, rule_sets={}, needs-resolve={}",
             router.domain_index.exact.len(),
             suffix_count,
             ip_total,
             router.slow_rules.len(),
             router.rule_sets.load().len(),
+            router.needs_ip_resolution(),
         );
 
         Ok(router)
@@ -1023,6 +1203,24 @@ impl ProxyRouter {
         rule_sets: Arc<ArcSwap<HashMap<String, RuleSet>>>,
         geoip_reader: Option<maxminddb::Reader<Vec<u8>>>,
     ) -> Self {
+        // 先判定"路由是否需要本地解析"：任何无 no-resolve 的 IP 谓词规则
+        // 才会触发 DNS。RULE-SET 按 behavior 细化（domain 型永远不需要）。
+        let needs_ip_resolution = {
+            let sets = rule_sets.load();
+            rules.iter().any(|rule| {
+                if rule.no_resolve {
+                    return false;
+                }
+                match &rule.rule_type {
+                    RuleType::RuleSet(name) => sets
+                        .get(name.as_str())
+                        .map(|set| set.requires_resolution())
+                        .unwrap_or(false),
+                    other => rule_type_needs_ip(other),
+                }
+            })
+        };
+
         let mut domain_index = DomainIndex::default();
         let mut ip_index = IpIndex::default();
         let mut slow_rules = Vec::new();
@@ -1070,6 +1268,7 @@ impl ProxyRouter {
             default_action,
             rule_sets,
             geoip_reader,
+            needs_ip_resolution: AtomicBool::new(needs_ip_resolution),
         }
     }
 
@@ -1080,18 +1279,17 @@ impl ProxyRouter {
         behavior: ProviderBehavior,
         ttl: Option<Duration>,
     ) -> Result<(), RouterError> {
-        let content = tokio::fs::read_to_string(path).await?;
-        let set = RuleSet::parse_content(
+        let raw = tokio::fs::read(path).await?;
+        let set = RuleSet::parse_provider_bytes(
             name,
-            &content,
+            &raw,
             &behavior,
             RuleSetSource::File(path.into()),
             ttl,
-        );
-        // ArcSwap 写：clone map → 插入 → 原子替换指针
-        let mut new_map = (**self.rule_sets.load()).clone();
-        new_map.insert(name.to_string(), set);
-        self.rule_sets.store(Arc::new(new_map));
+            None,
+        )
+        .map_err(RouterError::Parse)?;
+        self.install_rule_set(name, set);
         Ok(())
     }
 
@@ -1102,18 +1300,29 @@ impl ProxyRouter {
         behavior: ProviderBehavior,
         ttl: Option<Duration>,
     ) -> Result<(), RouterError> {
-        let content = fetch_url(url).await?;
-        let set = RuleSet::parse_content(
+        let raw = fetch_url(url).await?;
+        let set = RuleSet::parse_provider_bytes(
             name,
-            &content,
+            &raw,
             &behavior,
             RuleSetSource::Url(url.to_string()),
             ttl,
-        );
+            None,
+        )
+        .map_err(RouterError::Parse)?;
+        self.install_rule_set(name, set);
+        Ok(())
+    }
+
+    /// ArcSwap 写：clone map → 插入 → 原子替换指针。
+    /// 同时按需把"需要解析"标记置位（IP 型规则集可能带来新的 IP 谓词）。
+    fn install_rule_set(&self, name: &str, set: RuleSet) {
+        if set.requires_resolution() {
+            self.needs_ip_resolution.store(true, Ordering::Relaxed);
+        }
         let mut new_map = (**self.rule_sets.load()).clone();
         new_map.insert(name.to_string(), set);
         self.rule_sets.store(Arc::new(new_map));
-        Ok(())
     }
 
     pub async fn refresh_stale_rule_sets(&self) {
@@ -1150,27 +1359,46 @@ impl ProxyRouter {
     }
 
     pub fn route_domain(&self, domain: &str) -> RuleAction {
+        self.route_domain_opt(domain)
+            .unwrap_or_else(|| self.default_action.clone())
+    }
+
+    /// 仅域名规则匹配；未命中返回 None（调用方可据此决定是否需要解析 IP）。
+    pub fn route_domain_opt(&self, domain: &str) -> Option<RuleAction> {
         if let Some(action) = self.domain_index.lookup(domain) {
-            return action.clone();
+            return Some(action.clone());
         }
         for rule in &self.slow_rules {
             if let Some(action) = self.eval_slow_rule(rule, Some(domain), None, &EMPTY_CTX) {
-                return action;
+                return Some(action);
             }
         }
-        self.default_action.clone()
+        None
     }
 
     pub fn route_ip(&self, ip: &IpAddr) -> RuleAction {
+        self.route_ip_opt(ip)
+            .unwrap_or_else(|| self.default_action.clone())
+    }
+
+    /// 仅 IP 谓词规则匹配；未命中返回 None。
+    pub fn route_ip_opt(&self, ip: &IpAddr) -> Option<RuleAction> {
         if let Some(action) = self.ip_index.lookup(ip) {
-            return action.clone();
+            return Some(action.clone());
         }
         for rule in &self.slow_rules {
             if let Some(action) = self.eval_slow_rule(rule, None, Some(ip), &EMPTY_CTX) {
-                return action;
+                return Some(action);
             }
         }
-        self.default_action.clone()
+        None
+    }
+
+    /// 路由判定是否需要把域名解析成 IP（存在无 no-resolve 的 IP 谓词规则）。
+    ///
+    /// false 时上游调用方**不应**触发任何 DNS 查询（防泄漏第一性原理）。
+    pub fn needs_ip_resolution(&self) -> bool {
+        self.needs_ip_resolution.load(Ordering::Relaxed)
     }
 
     pub fn route(
@@ -1356,14 +1584,6 @@ impl ProxyRouter {
         None
     }
 
-    pub async fn create_direct_connection(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> Result<TcpStream, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(TcpStream::connect(format!("{}:{}", host, port)).await?)
-    }
-
     pub fn stats(&self) -> RouterStats {
         let suffix_count: usize = self
             .domain_index
@@ -1457,4 +1677,272 @@ pub struct RouterStats {
     pub direct_rules: usize,
     pub reject_rules: usize,
     pub default_action: RuleAction,
+}
+
+// ── RouteClassifier：给 DNS 模块按路由选上游组 ────────────────────────────────
+//
+// 只做纯域名规则匹配，绝不触发 DNS（`route_domain_opt` 只看 domain 索引和
+// 含域名的慢规则）。IP 谓词（cncidr/geoip 等 no-resolve 规则）在这里天然
+// 不生效 —— 这正是想要的：DNS 查询发生在拿到 IP 之前。
+impl crate::dns::RouteClassifier for ProxyRouter {
+    fn classify_domain(&self, domain: &str) -> crate::dns::RouteClass {
+        let action = self
+            .route_domain_opt(domain)
+            .unwrap_or_else(|| self.default_action.clone());
+        match action {
+            RuleAction::Direct => crate::dns::RouteClass::Direct,
+            // 代理组 / REJECT：都不应回退到直连 DNS。
+            // REJECT 的域名若被查询，用隧道 DNS 至少不会泄漏给本地 ISP。
+            RuleAction::Proxy | RuleAction::Reject | RuleAction::Named(_) => {
+                crate::dns::RouteClass::Proxy
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn router(rules: &str) -> ProxyRouter {
+        ProxyRouter::from_plain_str(rules).unwrap()
+    }
+
+    #[test]
+    fn route_classifier_maps_direct_proxy_and_default() {
+        use crate::dns::{RouteClass, RouteClassifier};
+        let r = router(
+            "DOMAIN-SUFFIX,direct.example,DIRECT\n\
+             DOMAIN-SUFFIX,proxy.example,PROXY\n\
+             DOMAIN-SUFFIX,blocked.example,REJECT\n\
+             FINAL,PROXY",
+        );
+        assert_eq!(r.classify_domain("a.direct.example"), RouteClass::Direct);
+        assert_eq!(r.classify_domain("a.proxy.example"), RouteClass::Proxy);
+        // REJECT 视为非直连，避免把被屏蔽域名交给本地 DNS
+        assert_eq!(r.classify_domain("blocked.example"), RouteClass::Proxy);
+        // 未命中任何规则 → 跟随 FINAL 动作
+        assert_eq!(r.classify_domain("unknown.example"), RouteClass::Proxy);
+    }
+
+    #[test]
+    fn route_classifier_honors_direct_final() {
+        use crate::dns::{RouteClass, RouteClassifier};
+        let r = router("DOMAIN-SUFFIX,proxy.example,PROXY\nFINAL,DIRECT");
+        assert_eq!(r.classify_domain("unknown.example"), RouteClass::Direct);
+        assert_eq!(r.classify_domain("proxy.example"), RouteClass::Proxy);
+    }
+
+    #[test]
+    fn no_resolve_ip_rules_never_trigger_dns() {
+        // 用户把 IP 规则都标了 no-resolve → 路由判定绝不需要解析域名
+        let r = router(
+            "DOMAIN-SUFFIX,a.com,DIRECT\n\
+             IP-CIDR,1.1.1.0/24,PROXY,no-resolve\n\
+             GEOIP,CN,DIRECT,no-resolve\n\
+             FINAL,PROXY",
+        );
+        assert!(!r.needs_ip_resolution());
+        // 域名规则命中：不解析
+        assert_eq!(r.route_domain_opt("a.com"), Some(RuleAction::Direct));
+        assert_eq!(r.route_domain_opt("www.a.com"), Some(RuleAction::Direct));
+        // 未命中的域名：保持 None，由调用方直接使用 default_action
+        assert_eq!(r.route_domain_opt("github.com"), None);
+        // 字面 IP 仍然能命中 no-resolve 规则（no-resolve 只控制"是否解析"）
+        assert_eq!(
+            r.route_ip(&"1.1.1.1".parse::<IpAddr>().unwrap()),
+            RuleAction::Proxy
+        );
+    }
+
+    #[test]
+    fn ip_rule_without_no_resolve_requires_resolution() {
+        let r = router(
+            "IP-CIDR,1.1.1.0/24,PROXY\n\
+             FINAL,DIRECT",
+        );
+        assert!(r.needs_ip_resolution());
+    }
+
+    #[test]
+    fn builtin_private_rules_do_not_require_resolution() {
+        // 只有内置私网/保留段 + FINAL 时也不应触发 DNS
+        let r = router("FINAL,PROXY");
+        assert!(!r.needs_ip_resolution());
+        // 但字面私网 IP 仍走 Direct（内置规则）
+        assert_eq!(
+            r.route_ip(&"10.1.2.3".parse::<IpAddr>().unwrap()),
+            RuleAction::Direct
+        );
+        assert_eq!(
+            r.route_ip(&"127.0.0.1".parse::<IpAddr>().unwrap()),
+            RuleAction::Direct
+        );
+    }
+
+    #[test]
+    fn route_ip_opt_reports_match_only() {
+        let r = router(
+            "IP-CIDR,203.0.113.0/24,DIRECT,no-resolve\n\
+             FINAL,PROXY",
+        );
+        assert_eq!(
+            r.route_ip_opt(&"203.0.113.5".parse::<IpAddr>().unwrap()),
+            Some(RuleAction::Direct)
+        );
+        assert_eq!(r.route_ip_opt(&"8.8.8.8".parse::<IpAddr>().unwrap()), None);
+    }
+
+    #[test]
+    fn ruleset_requires_resolution_only_with_ip_entries() {
+        let domain_set = RuleSet::parse_content(
+            "d",
+            "a.com\nb.com",
+            &ProviderBehavior::Domain,
+            RuleSetSource::Inline,
+            None,
+        );
+        assert!(!domain_set.requires_resolution());
+
+        let ip_set = RuleSet::parse_content(
+            "i",
+            "1.1.1.0/24",
+            &ProviderBehavior::IpCidr,
+            RuleSetSource::Inline,
+            None,
+        );
+        assert!(ip_set.requires_resolution());
+
+        // Classical 规则集只有域名时不应触发解析（如 applications.txt）
+        let classical_domain = RuleSet::parse_content(
+            "c",
+            "DOMAIN-SUFFIX,a.com",
+            &ProviderBehavior::Classical,
+            RuleSetSource::Inline,
+            None,
+        );
+        assert!(!classical_domain.requires_resolution());
+
+        let classical_ip = RuleSet::parse_content(
+            "c2",
+            "IP-CIDR,2.2.2.0/24",
+            &ProviderBehavior::Classical,
+            RuleSetSource::Inline,
+            None,
+        );
+        assert!(classical_ip.requires_resolution());
+    }
+
+    // ── .mrs 规则集 ──────────────────────────────────────────────────────────
+
+    fn mrs_fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("mrs")
+            .join(name)
+    }
+
+    fn load_mrs(name: &str, behavior: ProviderBehavior) -> Result<RuleSet, String> {
+        let raw = std::fs::read(mrs_fixture(name)).expect("读取 .mrs fixture");
+        RuleSet::parse_provider_bytes(name, &raw, &behavior, RuleSetSource::Inline, None, None)
+    }
+
+    #[test]
+    fn mrs_domain_set_parses_from_bytes() {
+        let set = load_mrs("115.mrs", ProviderBehavior::Domain).expect("解析 .mrs domain");
+        assert!(!set.requires_resolution(), "纯域名规则集不该触发 DNS");
+        // 14 条 +.xxx → 精确 14 + 后缀 14
+        assert_eq!(set.rule_count, 28);
+        assert!(set.domain_index.lookup("115.com").is_some());
+        assert!(set.domain_index.lookup("www.115.com").is_some());
+        assert!(set.domain_index.lookup("example.org").is_none());
+    }
+
+    #[test]
+    fn mrs_ipcidr_set_parses_from_bytes() {
+        let set = load_mrs("private.mrs", ProviderBehavior::IpCidr).expect("解析 .mrs ipcidr");
+        assert!(set.requires_resolution(), "IP 规则集应触发解析");
+        assert!(set
+            .ip_index
+            .lookup(&"10.1.2.3".parse::<IpAddr>().unwrap())
+            .is_some());
+        assert!(set
+            .ip_index
+            .lookup(&"192.168.1.1".parse::<IpAddr>().unwrap())
+            .is_some());
+        assert!(set
+            .ip_index
+            .lookup(&"1.1.1.1".parse::<IpAddr>().unwrap())
+            .is_none());
+    }
+
+    #[test]
+    fn mrs_behavior_mismatch_is_rejected() {
+        let err = load_mrs("115.mrs", ProviderBehavior::IpCidr).unwrap_err();
+        assert!(err.contains("behavior 不匹配"), "unexpected: {}", err);
+    }
+
+    #[test]
+    fn srs_is_rejected_with_actionable_message() {
+        let mut raw = b"SRS".to_vec();
+        raw.push(5);
+        raw.extend_from_slice(&[0u8; 32]);
+        let err = RuleSet::parse_provider_bytes(
+            "srs",
+            &raw,
+            &ProviderBehavior::Domain,
+            RuleSetSource::Inline,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains(".srs"), "unexpected: {}", err);
+    }
+
+    #[test]
+    fn explicit_mrs_format_does_not_silently_fall_back_to_text() {
+        let err = RuleSet::parse_provider_bytes(
+            "x",
+            b"payload:\n  - a.com\n",
+            &ProviderBehavior::Domain,
+            RuleSetSource::Inline,
+            None,
+            Some(ProviderFormat::Mrs),
+        )
+        .unwrap_err();
+        assert!(err.contains(".mrs"), "unexpected: {}", err);
+    }
+
+    #[tokio::test]
+    async fn rule_set_rule_routes_with_mrs_provider() {
+        let path = mrs_fixture("115.mrs");
+        let yaml = format!(
+            "rule-providers:\n  \
+               ads:\n    \
+                 type: file\n    \
+                 behavior: domain\n    \
+                 path: '{}'\n\
+             rules:\n  \
+               - RULE-SET,ads,DIRECT\n  \
+               - FINAL,PROXY\n",
+            path.to_string_lossy().replace('\\', "/")
+        );
+
+        let router = ProxyRouter::from_yaml_str(&yaml, Path::new("."))
+            .await
+            .expect("加载含 .mrs provider 的规则");
+
+        assert!(!router.needs_ip_resolution());
+        assert_eq!(router.route_domain_opt("115.com"), Some(RuleAction::Direct));
+        assert_eq!(
+            router.route_domain_opt("img.115cdn.com"),
+            Some(RuleAction::Direct)
+        );
+        assert_eq!(router.route_domain_opt("example.org"), None);
+        assert_eq!(
+            router.route(Some("example.org"), None, &EMPTY_CTX),
+            RuleAction::Proxy
+        );
+    }
 }
